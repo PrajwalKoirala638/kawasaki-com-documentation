@@ -6,11 +6,10 @@
     python3 main.py manuals
     python3 main.py parts
 
-Files go to PDFs/<category>/<year>/<vehicle>/, progress to kawasaki.db.
-Each run continues where the last one stopped; every category and year is listed again on each run,
-so new models are found. Vehicles already finished are not opened again.
+Files go to PDFs/<category>/<year>/<vehicle>/.
+Any old kawasaki.db is removed when a run starts, so every run checks everything from the beginning.
 Page addresses are upgraded to https. Everything is logged to the console only.
-A valid PDF is never overwritten; a corrupt one is renamed to *.pdf.bad and fetched again.
+A saved PDF is never modified or overwritten; a damaged one is deleted and downloaded again.
 """
 
 from __future__ import annotations  # postpone evaluation of type hints
@@ -48,7 +47,7 @@ from pypdf import PdfReader, PdfWriter  # count and crop PDF pages
 from pypdf.generic import RectangleObject  # PDF page boxes
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent  # folder containing this script
-DATABASE_PATH = SCRIPT_DIRECTORY / "kawasaki.db"  # database file
+DATABASE_PATH = SCRIPT_DIRECTORY / "kawasaki.db"  # removed when the next run starts
 PDF_DIRECTORY = SCRIPT_DIRECTORY / "PDFs"  # root folder for downloads
 PRINT_FILE = (
     SCRIPT_DIRECTORY / ".kawasaki_print.pdf"
@@ -211,16 +210,16 @@ def is_valid_pdf(path: Path) -> bool:  # quick integrity check
         )  # both markers present
 
 
-def rename_damaged_file(path: Path) -> None:  # move a damaged file out of the way
+def delete_damaged_file(path: Path) -> None:  # so a new copy can be downloaded
     logger.warning(
-        "%s is damaged; renaming it to *.bad so it can be downloaded again",
+        "%s is damaged; deleting it and downloading a new copy",
         relative_database_path(path),
-    )  # warn
-    path.replace(path.with_name(path.name + ".bad"))  # rename to *.bad
+    )
+    path.unlink(missing_ok=True)
 
 
 def has_usable_pdf(path: Path) -> bool:  # is a usable copy already here
-    """True for a usable file. A damaged one is moved aside so it can be downloaded again."""
+    """True for a usable file. A damaged one is deleted so it can be downloaded again."""
     if is_valid_pdf(path):  # file is fine
         logger.info(
             "Already on disk, so nothing is requested: %s (%s)",
@@ -229,7 +228,7 @@ def has_usable_pdf(path: Path) -> bool:  # is a usable copy already here
         )  # explain
         return True  # no download needed
     if path.is_file():  # file exists but is bad
-        rename_damaged_file(path)  # rename it
+        delete_damaged_file(path)
     return False  # download needed
 
 
@@ -299,6 +298,14 @@ def write_pdf_file(pdf_data: bytes, destination: Path) -> bool:  # write a file 
         temporary.unlink(missing_ok=True)  # remove the temporary name
 
 
+def save_pdf_if_missing(pdf_data: bytes, path: Path) -> tuple[str, Path]:
+    """Write the PDF only when there is no usable copy. A saved copy is never changed."""
+    if has_usable_pdf(path):
+        return "unchanged", path
+    write_pdf_file(pdf_data, path)
+    return "new", path
+
+
 # --------------------------------------------------------------------------- #
 # Database: only what is needed to continue where the last run stopped.
 # --------------------------------------------------------------------------- #
@@ -308,6 +315,8 @@ MANUAL_FILE_KIND, DIAGRAM_FILE_KIND = 1, 2  # kind of file
 SCHEMA = (  # tables, created only if missing
     "CREATE TABLE IF NOT EXISTS vehicles (id INTEGER PRIMARY KEY, category TEXT, year TEXT, "
     "folder TEXT, parts_done INTEGER, manual_done INTEGER)",
+    "CREATE TABLE IF NOT EXISTS finished_years (section TEXT, category TEXT, year TEXT, "
+    "PRIMARY KEY (section, category, year)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS files (vehicle_id INTEGER, kind INTEGER, item TEXT, file TEXT, "
     "PRIMARY KEY (vehicle_id, kind, item)) WITHOUT ROWID",
 )
@@ -396,8 +405,16 @@ def remove_duplicate_urls(items: list, get_url) -> list:  # keep the first of ea
     return unique_items
 
 
+def delete_old_database() -> None:  # every run starts fresh
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        old_file = DATABASE_PATH.with_name(DATABASE_PATH.name + suffix)
+        if old_file.exists():
+            old_file.unlink()
+            logger.info("Removed the old database file %s", old_file.name)
+
+
 def open_database(path: Path = DATABASE_PATH):
-    logger.info("Opening the progress database at %s", path)
+    logger.info("Progress database: %s", path)
     database = sqlite3.connect(path, timeout=30, isolation_level=None)  # autocommit
     database.row_factory = sqlite3.Row
     for schema_statement in SCHEMA:
@@ -405,28 +422,9 @@ def open_database(path: Path = DATABASE_PATH):
     return database
 
 
-def check_files_on_disk(database) -> None:  # reopen work whose file is gone
+def remove_partial_files() -> None:  # left behind if a run was killed
     for leftover_file in PDF_DIRECTORY.rglob(".kawasaki_*.part"):
         leftover_file.unlink(missing_ok=True)
-    for row in run_database_query(
-        database,
-        "SELECT f.vehicle_id, f.kind, f.item, f.file, v.category, v.year, v.folder "
-        "FROM files f JOIN vehicles v ON v.id = f.vehicle_id",
-    ):
-        path = vehicle_directory(row) / row["file"]
-        if is_valid_pdf(path):
-            continue
-        if path.is_file():
-            rename_damaged_file(path)
-        run_database_query(
-            database,
-            "DELETE FROM files WHERE vehicle_id = ? AND kind = ? AND item = ?",
-            row["vehicle_id"],
-            row["kind"],
-            row["item"],
-        )
-        column = "manual_done" if row["kind"] == MANUAL_FILE_KIND else "parts_done"
-        set_vehicle_done_status(database, row["vehicle_id"], column, False)
 
 
 # --------------------------------------------------------------------------- #
@@ -1227,7 +1225,7 @@ async def process_diagram(
     file_key = diagram_info["identifier"]
     try:
         if find_downloaded_file(database, vehicle, DIAGRAM_FILE_KIND, file_key):
-            return True  # downloaded on an earlier run
+            return True  # already saved in this run
         final_url, suggested, pdf_data = await run_with_retries(
             session,
             f"diagram {file_key}",
@@ -1236,12 +1234,7 @@ async def process_diagram(
         path = vehicle_directory(vehicle) / choose_pdf_filename(
             final_url, diagram_info["name"], suggested
         )
-        if not has_usable_pdf(path):
-            write_pdf_file(pdf_data, path)
-        elif path.read_bytes() != pdf_data:  # same name already in this folder
-            logger.warning(
-                "Diagram %s differs from %s and was NOT saved", file_key, path.name
-            )
+        save_pdf_if_missing(pdf_data, path)
         record_downloaded_file(
             database, vehicle["id"], DIAGRAM_FILE_KIND, file_key, path.name
         )
@@ -1885,19 +1878,47 @@ async def save_manual(
     session: Session, url: str, destination: Path
 ) -> tuple[str, Path]:  # status and file
     """destination carries the heading name, used if the server gives none."""
-    final_url, pdf_data = await capture_manual_pdf(session, url, lambda address: False)
-    if pdf_data is None:
-        raise ScrapeError("the manual viewer returned no file")
-    validate_pdf(pdf_data)
-    path = destination.parent / (
-        choose_pdf_filename(final_url, destination.stem)
-        if get_pdf_filename_from_url(final_url)
-        else destination.name  # flipbooks have no PDF address
+
+    def path_for(address: str) -> Path:
+        if get_pdf_filename_from_url(address):
+            return destination.parent / choose_pdf_filename(address, destination.stem)
+        return destination  # flipbooks have no PDF address
+
+    final_url, pdf_data = await capture_manual_pdf(
+        session, url, lambda address: has_usable_pdf(path_for(address))
     )
-    if has_usable_pdf(path):
-        return "skipped", path
-    write_pdf_file(pdf_data, path)
-    return "completed", path
+    if pdf_data is None:  # already saved, so nothing was downloaded or printed
+        return "unchanged", path_for(final_url)
+    validate_pdf(pdf_data)
+    return save_pdf_if_missing(pdf_data, path_for(final_url))
+
+
+def is_already_downloaded(database, vehicle, done_column: str, file_kind: int) -> bool:
+    """True only if the vehicle is marked finished AND its PDF files are really on disk."""
+    if not run_database_query(
+        database,
+        f"SELECT 1 FROM vehicles WHERE id = ? AND {done_column} = 1",
+        vehicle["id"],
+    ):
+        return False
+    recorded_files = run_database_query(
+        database,
+        "SELECT file FROM files WHERE vehicle_id = ? AND kind = ?",
+        vehicle["id"],
+        file_kind,
+    )
+    folder = vehicle_directory(vehicle)
+    if not recorded_files or not all(
+        is_valid_pdf(folder / row["file"]) for row in recorded_files
+    ):
+        return False
+    logger.info(
+        "Finished earlier: %s, %d PDF(s) in %s",
+        "manuals" if file_kind == MANUAL_FILE_KIND else "parts",
+        len(recorded_files),
+        relative_database_path(folder),
+    )
+    return True
 
 
 async def process_manual_vehicle(
@@ -1905,11 +1926,9 @@ async def process_manual_vehicle(
 ) -> None:  # one vehicle
     vehicle_id = vehicle["id"]  # database id
     label = f"{vehicle['year']} {vehicle['code']}"  # readable name
-    if run_database_query(
-        database, "SELECT 1 FROM vehicles WHERE id = ? AND manual_done = 1", vehicle_id
-    ):  # finished earlier
-        statistics["skipped"] += 1  # the startup scan already confirmed the files
-        return  # no request at all
+    if is_already_downloaded(database, vehicle, "manual_done", MANUAL_FILE_KIND):
+        statistics["skipped"] += 1
+        return
     try:  # report any failure
         section = await open_section(session, MANUALS_TILE)  # manuals section
         pattern = build_vehicle_url_pattern(section)  # expected URL shape
@@ -1968,7 +1987,7 @@ async def process_manual_vehicle(
             file_key = f"{name}.pdf"  # identity in the database
             folder = vehicle_directory(vehicle)
             try:  # one failure must not stop the rest
-                status = "skipped"
+                status = "unchanged"
                 path = find_downloaded_file(
                     database, vehicle, MANUAL_FILE_KIND, file_key
                 )
@@ -1982,9 +2001,7 @@ async def process_manual_vehicle(
                 record_downloaded_file(
                     database, vehicle_id, MANUAL_FILE_KIND, file_key, path.name
                 )
-                statistics[
-                    "saved" if status == "completed" else "skipped"
-                ] += 1  # count it
+                statistics[status] += 1  # new or unchanged
             except Exception as exception:  # this manual failed
                 error_count += 1  # for the vehicle
                 statistics["failed"] += 1  # for the run
@@ -2052,12 +2069,35 @@ async def scrape_all_categories(
                     failures, f"{section} years of {category_slug}", exception
                 )
 
+        if not years:  # keep the order: do not move on to the next category
+            logger.error(
+                "Stopping: no years could be listed for category %s", category_slug
+            )
+            for failure in failures:
+                logger.info("  failed: %s", failure)
+            return False
+
         newest_first = sorted(
             years,
             key=lambda year_text: int(year_text) if year_text.isdigit() else 0,
             reverse=True,
         )
         for year in newest_first:
+            if all(
+                run_database_query(
+                    database,
+                    "SELECT 1 FROM finished_years WHERE section = ? AND category = ? AND year = ?",
+                    section,
+                    category_slug,
+                    year,
+                )
+                for section in years[year]
+            ):
+                logger.info(
+                    "%s %s was already finished in this run", category_slug, year
+                )
+                continue
+            failures_before_year = len(failures)
             vehicles: dict = {}  # vehicle id -> {section: vehicle}
             for section in years[year]:
                 try:
@@ -2095,16 +2135,24 @@ async def scrape_all_categories(
                         failures,
                     )
                 if "parts" in vehicle_by_section:
-                    if run_database_query(
+                    if not is_already_downloaded(
                         database,
-                        "SELECT 1 FROM vehicles WHERE id = ? AND parts_done = 1",
-                        vehicle_by_section["parts"]["id"],
+                        vehicle_by_section["parts"],
+                        "parts_done",
+                        DIAGRAM_FILE_KIND,
                     ):
-                        logger.info("All diagrams were finished earlier; skipping")
-                    else:
                         await process_parts_vehicle(
                             session, database, vehicle_by_section["parts"], failures
                         )
+            if len(failures) == failures_before_year:  # nothing left to retry
+                for section in years[year]:
+                    run_database_query(
+                        database,
+                        "INSERT OR IGNORE INTO finished_years VALUES (?, ?, ?)",
+                        section,
+                        category_slug,
+                        year,
+                    )
             logger.info("Finished %s %s", category_slug, year)
         logger.info("Finished category %s", category_slug)
 
@@ -2175,9 +2223,10 @@ async def main(workflows: list[str]) -> int:  # run the chosen workflows
         )  # stop cleanly
     except NotImplementedError:  # Windows
         pass  # not available there
-    database = open_database()  # open the database
+    delete_old_database()
+    database = open_database()  # a new, empty database
     try:  # always close it
-        check_files_on_disk(database)  # reopen work whose file is gone
+        remove_partial_files()
         try:
             results = await run_workflows(workflows, database)  # download
         except DiskFullError as exception:
@@ -2213,6 +2262,6 @@ if __name__ == "__main__":  # only when run directly
         sys.exit(asyncio.run(main(arguments or ["manuals", "parts"])))  # run and exit
     except (KeyboardInterrupt, asyncio.CancelledError):  # stopped
         logger.warning(
-            "Interrupted; progress is saved and the next run will resume"
+            "Interrupted; saved PDFs are kept and the next run starts from the beginning"
         )  # report it
         sys.exit(130)  # interrupted exit code
