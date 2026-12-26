@@ -979,6 +979,8 @@ async def list_vehicles(
                 "code": code,
             }
         )  # site code
+    position = {option["value"]: index for index, option in enumerate(found)}
+    queue.sort(key=lambda vehicle: position[vehicle["option"]])  # dropdown order
     log.info("%s lists %d vehicle(s) for %s %s", title, len(queue), name, year)
     return queue
 
@@ -1894,7 +1896,13 @@ async def run_scrape(session: Session, database, wanted: list[str]) -> bool:
         except Exception as exception:
             note_failure(failures, f"{section} categories", exception)
 
-    for number, (slug, offered) in enumerate(categories.items(), 1):
+    def site_number(item) -> int:  # the dropdown's value: 1, 2, 3, ...
+        value = next(iter(item[1].values()))["value"]
+        return int(value) if value.isdigit() else sys.maxsize
+
+    ordered = sorted(categories.items(), key=site_number)
+    log.info("Category order: %s", ", ".join(slug for slug, _ in ordered))
+    for number, (slug, offered) in enumerate(ordered, 1):
         log.info("##### Category %d of %d: %s #####", number, len(categories), slug)
         years: dict = {}  # year -> sections that list it
         for section, category in offered.items():
