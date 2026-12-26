@@ -2,12 +2,13 @@
 # The docstring below describes how to install and run the script.
 """Kawasaki.com documentation scraper.
 
-    python3 main.py            # manuals, then parts
+    python3 main.py            # manuals and parts, vehicle by vehicle
     python3 main.py manuals
     python3 main.py parts
 
 Files go to PDFs/<category>/<year>/<vehicle>/, progress to kawasaki.db.
-Each run continues where the last one stopped; finished categories and years are not listed again.
+Each run continues where the last one stopped; every category and year is listed again on each run,
+so new models are found. Vehicles already finished are not opened again.
 Page addresses are upgraded to https. Everything is logged to the console only.
 A valid PDF is never overwritten; a corrupt one is renamed to *.pdf.bad and fetched again.
 """
@@ -79,7 +80,6 @@ OWNER_CENTER_URL = "https://www.kawasaki.com/en-us/owner-center"  # starting pag
 ORIGIN = "https://www.kawasaki.com"  # site origin
 MANUALS_TILE = "OWNER'S & SERVICE MANUALS"  # heading of the manuals tile
 PARTS_TILE = "PARTS"  # heading of the parts tile
-MANUAL_CATEGORIES = ("MOTORCYCLE",)  # categories scanned for manuals
 
 CATEGORY, YEAR, PRODUCT = (
     "#productCategory",
@@ -127,6 +127,10 @@ class ScrapeError(RuntimeError):  # general scraping failure
 
 class StuckError(ScrapeError):  # waiting did not help, but a fresh browser might
     """A viewer or page stopped responding; the retry starts a new browser first."""
+
+
+class DiskFullError(BaseException):  # not an Exception, so no handler swallows it
+    """No space left, so every further download would fail."""
 
 
 class NoPdfError(ScrapeError):  # failure that is not retried
@@ -253,7 +257,7 @@ def write_pdf_file(data: bytes, destination: Path) -> bool:  # write a file safe
     if (
         shutil.disk_usage(destination.parent).free < MINIMUM_FREE_BYTES
     ):  # low disk space
-        raise OSError(errno.ENOSPC, "disk is nearly full")  # stop before writing
+        raise DiskFullError("disk is nearly full")  # stop the run before writing
     descriptor, name = tempfile.mkstemp(
         dir=destination.parent, prefix=".kawasaki_", suffix=".part"
     )  # temporary file
@@ -273,6 +277,10 @@ def write_pdf_file(data: bytes, destination: Path) -> bool:  # write a file safe
                 return False  # nothing written
             temporary.replace(destination)  # rename into place
         return True  # file created
+    except OSError as exception:
+        if exception.errno == errno.ENOSPC:  # filled up while writing
+            raise DiskFullError("disk is full") from exception
+        raise
     finally:  # runs on every exit
         temporary.unlink(missing_ok=True)  # remove the temporary name
 
@@ -288,8 +296,6 @@ SCHEMA = (  # tables, created only if missing
     "folder TEXT, parts_done INTEGER, manual_done INTEGER)",
     "CREATE TABLE IF NOT EXISTS files (vehicle_id INTEGER, kind INTEGER, item TEXT, file TEXT, "
     "PRIMARY KEY (vehicle_id, kind, item)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS years (section TEXT, category TEXT, year TEXT, "  # finished years
-    "PRIMARY KEY (section, category, year)) WITHOUT ROWID",
 )
 
 
@@ -397,13 +403,6 @@ def check_files_on_disk(database) -> None:  # reopen work whose file is gone
         )
         column = "manual_done" if row["kind"] == MANUAL else "parts_done"
         set_done(database, row["vehicle_id"], column, False)
-        run_query(
-            database,
-            "DELETE FROM years WHERE section = ? AND category = ? AND year IN (?, '')",
-            MANUALS_TILE if row["kind"] == MANUAL else PARTS_TILE,
-            row["category"],
-            row["year"],
-        )
 
 
 # --------------------------------------------------------------------------- #
@@ -909,141 +908,78 @@ def section_pattern(section: str) -> re.Pattern:  # pattern for vehicle pages
     )  # path/year/code
 
 
-async def iterate_vehicles(
-    session: Session, database, title: str, failures: list, only=()
-):  # iterate all vehicles
-    """Yield every vehicle of every category and year. Always rediscovers, so new ones are found."""
-    form_url = await open_section(session, title)  # form for this section
+async def list_categories(session: Session, title: str) -> list[dict]:
+    """The vehicle categories offered by one section's form."""
+    form_url = await open_section(session, title)
 
-    async def categories():  # read the categories
-        await navigate(session.page, form_url)  # open the form
-        found = [
-            option
-            for option in await read_dropdown_options(session.page, CATEGORY)
-            if not only or option["text"].upper() in only
-        ]  # filter
-        if not found:  # none available
-            raise ScrapeError("no vehicle categories found")  # fail
-        return found  # category options
+    async def read():
+        await navigate(session.page, form_url)
+        found = await read_dropdown_options(session.page, CATEGORY)
+        if not found:
+            raise ScrapeError("no vehicle categories found")
+        return found
 
-    for category in await run_with_retries(
-        session, "discover categories", categories
-    ):  # each category
-        value, name = category["value"], category["text"]  # value and label
-        slug = make_safe_name(name)
-        if run_query(  # an empty year marks the whole category as finished
-            database,
-            "SELECT 1 FROM years WHERE section = ? AND category = ? AND year = ''",
-            title,
-            slug,
-        ):
-            log.info("%s was finished earlier; continuing with the next category", name)
-            continue
-        before_category = len(failures)
-        try:  # one bad category must not stop the rest
-            years = await run_with_retries(
-                session, f"years of {name}", lambda: open_form(session, form_url, value)
-            )  # list years
-        except Exception as exception:  # discovery failed
-            failures.append(
-                f"{name}: year discovery failed: {exception}"
-            )  # remember it
-            report_failure(failures[-1], exception)  # report it
-            continue  # next category
-        years.sort(
-            key=lambda option: int(option["value"]) if option["value"].isdigit() else 0,
-            reverse=True,
-        )  # newest first
-        for year in (option["value"] for option in years):
-            if run_query(
-                database,
-                "SELECT 1 FROM years WHERE section = ? AND category = ? AND year = ?",
-                title,
-                slug,
-                year,
-            ):
-                log.info("%s %s was finished earlier; not listing it again", name, year)
-                continue
-            await asyncio.sleep(2)  # do not hammer the site
-            try:  # one bad year must not stop the rest
-                found = await run_with_retries(
-                    session,
-                    f"vehicles of {name} {year}",
-                    lambda: open_form(session, form_url, value, year),
+    return await run_with_retries(session, f"categories of {title}", read)
+
+
+async def list_years(session: Session, title: str, category: dict) -> list[str]:
+    form_url = await open_section(session, title)
+    years = await run_with_retries(
+        session,
+        f"{title} years of {category['text']}",
+        lambda: open_form(session, form_url, category["value"]),
+    )
+    return [option["value"] for option in years]
+
+
+async def list_vehicles(
+    session: Session, database, title: str, category: dict, year: str
+) -> list[dict]:
+    """Every vehicle one section lists for a category and year."""
+    form_url = await open_section(session, title)
+    value, name = category["value"], category["text"]
+    await asyncio.sleep(2)  # do not hammer the site
+    found = await run_with_retries(
+        session,
+        f"{title} vehicles of {name} {year}",
+        lambda: open_form(session, form_url, value, year),
+    )
+    queue = []
+    used = set()  # folder names taken in this year
+    for option in sorted(found, key=lambda option: option["value"]):  # stable order
+        code = next(
+            (
+                str(data_value).strip()
+                for data_key, data_value in option["dataset"].items()
+                if data_value
+                and (
+                    "modelcode" in data_key.lower()
+                    or data_key.lower() in ("code", "model")
                 )
-            except Exception as exception:
-                failures.append(f"{name} {year}: vehicle discovery failed: {exception}")
-                report_failure(failures[-1], exception)
-                continue
-            queue = []
-            used = set()  # folder names taken in this year
-            for option in sorted(
-                found, key=lambda option: option["value"]
-            ):  # stable order
-                code = next(
-                    (
-                        str(data_value).strip()
-                        for data_key, data_value in option["dataset"].items()
-                        if data_value
-                        and (
-                            "modelcode" in data_key.lower()
-                            or data_key.lower() in ("code", "model")
-                        )
-                    ),
-                    option["value"].strip(),
-                )  # model code
-                folder = make_safe_name(option["text"])  # folder from the label
-                if folder in used:  # name taken
-                    folder = make_safe_name(
-                        f"{folder}_{code}"
-                    )  # add the code to separate them
-                used.add(folder)  # reserve it
-                vehicle_id = vehicle_id_for(
-                    database, make_safe_name(name), year, folder
-                )  # find or add it
-                queue.append(
-                    {
-                        "id": vehicle_id,
-                        "category": make_safe_name(name),
-                        "category_value": value,
-                        "year": year,
-                        "folder": folder,  # facts
-                        "name": option["text"],
-                        "option": option[
-                            "value"
-                        ],  # kept in memory, not in the database
-                        "code": code,
-                    }
-                )  # site code
-            log.info(
-                "The website lists %d vehicle(s) for %s %s", len(found), name, year
-            )
-            before = len(failures)
-            for number, vehicle in enumerate(queue, 1):
-                log.info(
-                    "========== Vehicle %d of %d: %s %s (%s) ==========",
-                    number,
-                    len(queue),
-                    year,
-                    vehicle["name"],
-                    vehicle["code"],
-                )
-                yield vehicle
-            if len(failures) == before:  # nothing failed, so skip this year next run
-                run_query(
-                    database,
-                    "INSERT OR IGNORE INTO years VALUES (?, ?, ?)",
-                    title,
-                    slug,
-                    year,
-                )
-        if len(failures) == before_category:
-            run_query(
-                database,
-                "INSERT OR IGNORE INTO years VALUES (?, ?, '')",
-                title,
-                slug,
-            )
+            ),
+            option["value"].strip(),
+        )  # model code
+        folder = make_safe_name(option["text"])  # folder from the label
+        if folder in used:  # name taken
+            folder = make_safe_name(f"{folder}_{code}")  # add the code to separate them
+        used.add(folder)  # reserve it
+        vehicle_id = vehicle_id_for(
+            database, make_safe_name(name), year, folder
+        )  # find or add it
+        queue.append(
+            {
+                "id": vehicle_id,
+                "category": make_safe_name(name),
+                "category_value": value,
+                "year": year,
+                "folder": folder,  # facts
+                "name": option["text"],
+                "option": option["value"],  # kept in memory, not in the database
+                "code": code,
+            }
+        )  # site code
+    log.info("%s lists %d vehicle(s) for %s %s", title, len(queue), name, year)
+    return queue
 
 
 # --------------------------------------------------------------------------- #
@@ -1278,26 +1214,6 @@ async def process_parts_vehicle(
         report_failure(
             f"The parts for {label} could not be completed", exception
         )  # report it
-
-
-async def run_parts(session: Session, database) -> bool:  # parts workflow
-    failures: list[str] = []  # everything that failed
-    async for vehicle in iterate_vehicles(
-        session, database, PARTS_TILE, failures
-    ):  # every vehicle
-        if run_query(
-            database,
-            "SELECT 1 FROM vehicles WHERE id = ? AND parts_done = 1",
-            vehicle["id"],
-        ):  # finished earlier
-            log.info("All diagrams were finished earlier; skipping")  # explain
-        else:  # work remains
-            await process_parts_vehicle(
-                session, database, vehicle, failures
-            )  # process it
-    for failure in failures:  # every failure
-        log.info("  failed: %s", failure)  # list each
-    return not failures  # success flag
 
 
 # --------------------------------------------------------------------------- #
@@ -1934,19 +1850,88 @@ async def process_manual_vehicle(
         )  # report it
 
 
-async def run_manuals(session: Session, database) -> bool:  # manuals workflow
-    statistics, failures = Counter(), []  # totals and failures
-    async for vehicle in iterate_vehicles(
-        session, database, MANUALS_TILE, failures, MANUAL_CATEGORIES
-    ):  # every motorcycle
-        statistics["vehicles"] += 1  # count it
-        await process_manual_vehicle(
-            session, database, vehicle, statistics, failures
-        )  # process it
-    log.info("Manuals: %s", dict(statistics))  # summary
-    for failure in failures:  # every failure
-        log.info("  failed: %s", failure)  # list it
-    return not failures  # a vehicle with no online manual is not a failure
+# --------------------------------------------------------------------------- #
+# Scraping order: category, then year, then vehicle (manuals and parts together)
+# --------------------------------------------------------------------------- #
+
+SECTIONS = {"manuals": MANUALS_TILE, "parts": PARTS_TILE}
+
+
+def note_failure(failures: list, what: str, exception) -> None:
+    failures.append(f"{what}: {first_error_line(exception)}")
+    report_failure(failures[-1], exception)
+
+
+async def run_scrape(session: Session, database, wanted: list[str]) -> bool:
+    statistics, failures = Counter(), []
+
+    categories: dict = {}  # category -> {section: its dropdown option}, in site order
+    for section in wanted:
+        try:
+            for option in await list_categories(session, SECTIONS[section]):
+                slug = make_safe_name(option["text"])
+                categories.setdefault(slug, {})[section] = option
+        except Exception as exception:
+            note_failure(failures, f"{section} categories", exception)
+
+    for number, (slug, offered) in enumerate(categories.items(), 1):
+        log.info("##### Category %d of %d: %s #####", number, len(categories), slug)
+        years: dict = {}  # year -> sections that list it
+        for section, category in offered.items():
+            try:
+                for year in await list_years(session, SECTIONS[section], category):
+                    years.setdefault(year, []).append(section)
+            except Exception as exception:
+                note_failure(failures, f"{section} years of {slug}", exception)
+
+        newest_first = sorted(
+            years, key=lambda y: int(y) if y.isdigit() else 0, reverse=True
+        )
+        for year in newest_first:
+            vehicles: dict = {}  # vehicle id -> {section: vehicle}
+            for section in years[year]:
+                try:
+                    for vehicle in await list_vehicles(
+                        session, database, SECTIONS[section], offered[section], year
+                    ):
+                        vehicles.setdefault(vehicle["id"], {})[section] = vehicle
+                except Exception as exception:
+                    note_failure(
+                        failures, f"{section} vehicles of {slug} {year}", exception
+                    )
+
+            for count, entry in enumerate(vehicles.values(), 1):
+                first = next(iter(entry.values()))
+                log.info(
+                    "========== %s %s, vehicle %d of %d: %s ==========",
+                    slug,
+                    year,
+                    count,
+                    len(vehicles),
+                    first["name"],
+                )
+                if "manuals" in entry:
+                    await process_manual_vehicle(
+                        session, database, entry["manuals"], statistics, failures
+                    )
+                if "parts" in entry:
+                    if run_query(
+                        database,
+                        "SELECT 1 FROM vehicles WHERE id = ? AND parts_done = 1",
+                        entry["parts"]["id"],
+                    ):
+                        log.info("All diagrams were finished earlier; skipping")
+                    else:
+                        await process_parts_vehicle(
+                            session, database, entry["parts"], failures
+                        )
+            log.info("Finished %s %s", slug, year)
+        log.info("Finished category %s", slug)
+
+    log.info("Manuals: %s", dict(statistics))
+    for failure in failures:
+        log.info("  failed: %s", failure)
+    return not failures
 
 
 # --------------------------------------------------------------------------- #
@@ -1980,19 +1965,18 @@ async def run_workflows(
     try:  # always stop the display
         session = Session(headless)  # browser holder
         try:  # always close the browser
-            for name in workflows:  # each workflow
-                log.info("===== %s workflow =====", name)  # banner
-                results[name] = False  # assume failure
-                try:  # isolate the workflows
-                    await session.ensure_working_browser()  # ensure a browser
-                    results[name] = await {
-                        "manuals": run_manuals,
-                        "parts": run_parts,
-                    }[name](
-                        session, database
-                    )  # run it
-                except Exception:  # unexpected error
-                    log.exception("%s workflow failed", name)  # report with traceback
+            name = " + ".join(workflows)
+            results[name] = False  # assume failure
+            try:
+                for round_number in (1, 2):  # second pass retries failures
+                    await session.ensure_working_browser()
+                    results[name] = await run_scrape(session, database, workflows)
+                    if results[name]:
+                        break
+                    if round_number == 1:
+                        log.info("Making a second pass over what failed")
+            except Exception:
+                log.exception("Scraping failed")
         finally:  # browser cleanup
             await session.close()  # close it
     finally:  # display cleanup
@@ -2012,7 +1996,11 @@ async def main(workflows: list[str]) -> int:  # run the chosen workflows
     database = open_database()  # open the database
     try:  # always close it
         check_files_on_disk(database)  # reopen work whose file is gone
-        results = await run_workflows(workflows, database)  # download
+        try:
+            results = await run_workflows(workflows, database)  # download
+        except DiskFullError as exception:
+            log.error("Stopped: %s. Free some space and run again.", exception)
+            return 1
         for name, succeeded in results.items():  # each result
             log.info("%s: %s", name, "SUCCESS" if succeeded else "FAILED")  # print it
         log.info("Total time: %ds", time.monotonic() - started)  # duration
@@ -2027,6 +2015,7 @@ if __name__ == "__main__":  # only when run directly
         print("Usage: python3 main.py [manuals|parts]", file=sys.stderr)  # show usage
         sys.exit(2)  # usage error code
     PDF_ROOT.mkdir(parents=True, exist_ok=True)  # data folders
+    lock = take_lock()  # held until the process exits
     logging.basicConfig(  # configure logging
         level=logging.INFO,  # our own messages only
         format="%(asctime)s | %(levelname)-7s | %(message)s",  # aligned columns
@@ -2036,7 +2025,6 @@ if __name__ == "__main__":  # only when run directly
     logging.captureWarnings(True)  # route Python warnings to the log
     os.environ.pop("DEBUG", None)  # keeps Playwright from printing cookies and requests
     logging.getLogger("pypdf").setLevel(logging.ERROR)  # hide library chatter
-    lock = take_lock()  # held until the process exits
     try:  # handle Ctrl+C and SIGTERM
         sys.exit(asyncio.run(main(arguments or ["manuals", "parts"])))  # run and exit
     except (KeyboardInterrupt, asyncio.CancelledError):  # stopped
