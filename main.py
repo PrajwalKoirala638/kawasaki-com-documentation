@@ -488,6 +488,7 @@ class Session:  # owns the browser
         self.browser = self.context = self.page = None  # not started yet
         self.launcher = None  # owns the Firefox process
         self.pending: set = set()  # site data requests still in flight
+        self.gave_up: set = set()  # manuals skipped after the full wait, this run
         self.reload = False  # True after a failed form step
         self.tiles: dict[str, str] = {}  # owner center links, read once
 
@@ -1410,7 +1411,7 @@ async def print_to_pdf(
 
 
 async def wait_viewer_controls(
-    session: Session, page, viewer, problems
+    session: Session, page, viewer, problems, deadline: float
 ):  # get a working toolbar
     controls = (
         EBOOK_PAGE,
@@ -1418,7 +1419,6 @@ async def wait_viewer_controls(
         EBOOK_PRINT,
     )  # page box, last-page and print buttons
     woke = False  # whether the mouse was moved yet
-    deadline = time.monotonic() + VIEWER_SECONDS  # one long wait
     refresh = time.monotonic() + REFRESH_SECONDS  # when to reload the page
     log.info(
         "Waiting up to %d minutes for the flipbook toolbar", VIEWER_SECONDS // 60
@@ -1450,9 +1450,7 @@ async def wait_viewer_controls(
                 log.warning("Refresh failed: %s", first_error_line(exception))
             refresh, woke = time.monotonic() + REFRESH_SECONDS, False  # restart
         await page.wait_for_timeout(500)  # pause
-    raise StuckError(
-        await viewer_report(page, viewer, problems)
-    )  # the retry restarts the browser
+    raise NoPdfError(await viewer_report(page, viewer, problems))  # skip, no retry
 
 
 async def viewer_report(page, viewer, problems) -> str:  # build the explanation
@@ -1484,7 +1482,7 @@ async def viewer_report(page, viewer, problems) -> str:  # build the explanation
 
 
 async def capture_ebook(
-    session: Session, page, viewer, known, problems
+    session: Session, page, viewer, known, problems, deadline: float
 ) -> tuple[str, bytes | None]:  # export a flipbook
     """Go to the last page, click Printing, then export pages 1 to last."""
     log.info(
@@ -1492,7 +1490,7 @@ async def capture_ebook(
     )  # explain
     await wait_for_images(page, "eBook viewer")  # wait for the viewer
     viewer = await wait_viewer_controls(
-        session, page, viewer, problems
+        session, page, viewer, problems, deadline
     )  # make sure the toolbar works
 
     async def read_shown_page_number() -> int:  # current page number
@@ -1569,6 +1567,8 @@ async def capture_pdf(
     session: Session, manual_url: str, known
 ) -> tuple[str, bytes | None]:  # get a manual
     """Open the viewer in a scratch tab: (final URL, bytes, or None if a copy already exists)."""
+    if manual_url in session.gave_up:
+        raise NoPdfError("skipped: already waited the full time in this run")
     log.info("Opening the manual viewer: %s", shorten_url(manual_url))  # explain
     page = await session.open_tab()  # scratch tab in the same window
     responses, downloads = [], []  # captured results
@@ -1657,7 +1657,8 @@ async def capture_pdf(
                 "The direct download returned HTTP %s and no PDF; watching the tab",
                 reply.status,
             )  # fall back to the loop below
-        deadline = time.monotonic() + RENDER_SECONDS  # overall limit
+        deadline = time.monotonic() + VIEWER_SECONDS  # then this manual is skipped
+        refresh = time.monotonic() + REFRESH_SECONDS  # next reload
         tried: set = set()  # already examined
         report = time.monotonic() + 15  # next progress message
         while time.monotonic() < deadline:  # watch until something usable appears
@@ -1691,13 +1692,17 @@ async def capture_pdf(
                 if data.startswith(b"%PDF-"):  # got it
                     return source, data  # done
             if viewer := await find_ebook_frame(page):  # eBook viewer
-                return await capture_ebook(
-                    session, page, viewer, known, problems
-                )  # export it
+                try:
+                    return await capture_ebook(
+                        session, page, viewer, known, problems, deadline
+                    )  # export it
+                except NoPdfError:
+                    session.gave_up.add(manual_url)
+                    raise
             if (
                 status
                 and status >= 400
-                and time.monotonic() > deadline - RENDER_SECONDS + WAIT_SECONDS
+                and time.monotonic() > deadline - VIEWER_SECONDS + WAIT_SECONDS
             ):  # still refused
                 break  # stop waiting
             if time.monotonic() >= report:  # long wait
@@ -1705,6 +1710,19 @@ async def capture_pdf(
                 log.info(
                     "Still waiting on the viewer at %s", shorten_url(page.url)
                 )  # progress
+            if time.monotonic() >= refresh:  # no controls yet, so load it again
+                log.info("No controls yet, refreshing: %s", shorten_url(manual_url))
+                problems.clear()
+                try:
+                    reply = await page.goto(
+                        manual_url,
+                        wait_until="domcontentloaded",
+                        referer=f"{ORIGIN}/",
+                    )
+                    status = reply.status if reply else status
+                except PlaywrightError as exception:  # try again next minute
+                    log.warning("Refresh failed: %s", first_error_line(exception))
+                refresh = time.monotonic() + REFRESH_SECONDS
             await page.wait_for_timeout(500)  # pause
         links = await page.evaluate(  # links in the page
             """() => [...performance.getEntriesByType('resource').map(entry => entry.name),  /* loaded resources */
@@ -1728,9 +1746,11 @@ async def capture_pdf(
             raise NoPdfError(
                 f"the server kept answering HTTP {status} for {shorten_url(page.url)} (page says {page_text!r})"
             )  # no retry
-        raise StuckError(
-            f"viewer exposed no PDF (HTTP {status}, page text {page_text!r})"
-        )  # retry, then report
+        session.gave_up.add(manual_url)
+        raise NoPdfError(
+            f"no controls after {VIEWER_SECONDS // 60} minutes, skipping "
+            f"(HTTP {status}, page text {page_text!r})"
+        )  # not retried in this run
     finally:  # cleanup
         await close_extra_tabs(session)  # the viewer tab and any popups
 
