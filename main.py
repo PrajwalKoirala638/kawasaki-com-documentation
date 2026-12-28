@@ -725,6 +725,7 @@ async def wait_for_images(
         -1,
     )  # stall limit, stable checks, most images done
     next_report_time = started_at + 10  # next progress message
+    next_refresh_time = started_at + REFRESH_SECONDS  # reload if nothing loads by then
     logger.info(
         "Waiting for the %s to finish loading its images", description
     )  # explain
@@ -750,6 +751,7 @@ async def wait_for_images(
         if strict and loaded_images > most_loaded_images:  # progress was made
             most_loaded_images = loaded_images  # remember the new high
             deadline = time.monotonic() + seconds  # progress restarts the stall clock
+            next_refresh_time = time.monotonic() + REFRESH_SECONDS  # and this one
         if strict and not ready and time.monotonic() >= next_report_time:  # long wait
             next_report_time = time.monotonic() + 10  # again in 10s
             logger.info(
@@ -761,6 +763,23 @@ async def wait_for_images(
         stable_checks = stable_checks + 1 if ready else 0  # count consecutive successes
         if stable_checks >= 3:  # steady enough
             return  # done
+        if strict and not ready and time.monotonic() >= next_refresh_time:  # nothing
+            logger.info(
+                "Nothing new has loaded for %d seconds, refreshing the page: %s",
+                REFRESH_SECONDS,
+                shorten_url(page.url),
+            )  # explain
+            next_refresh_time = time.monotonic() + REFRESH_SECONDS  # next reload
+            try:  # a failed reload must not end the wait
+                await page.reload(wait_until="domcontentloaded")  # refresh
+                await page.evaluate(
+                    "document.images && Array.from(document.images).forEach(image => image.loading = 'eager')"
+                )  # load all
+                await page.evaluate(
+                    "window.scrollTo(0, document.body.scrollHeight)"
+                )  # scroll to the end
+            except PlaywrightError as exception:  # try again at the next refresh
+                logger.warning("Refresh failed: %s", get_first_error_line(exception))
         await page.wait_for_timeout(500 if strict else 200)  # pause before retrying
     if strict:  # loading is mandatory
         raise StuckError(
